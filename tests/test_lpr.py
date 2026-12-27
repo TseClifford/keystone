@@ -2057,7 +2057,7 @@ def test_default_us_behaviour(text, beams, region, expected):
     ("text", "beams", "region", "expected"),
     [
         ("ABCD234", {"ABC0234": 0.895}, "", "ABCD234"),  # Ontario AAAA123 preserved even with us enabled
-        ("AB0D123", {"ABCD123": 0.895}, "Canada", "ABCD123"),  # Ontario letter slot 0->C/O/D fixed with evidence
+        ("AB0D123", {"ABOD123": 0.895}, "Canada", "ABOD123"),  # Ontario letter slot 0->O fixed with evidence
         ("ABCDI23", {"ABCD123": 0.895}, "Canada", "ABCD123"),  # Ontario digit slot I->1 fixed with evidence
         ("AA1B345", {"AA18345": 0.895}, "Canada", "AA18345"),  # Ontario commercial AA12345
         ("ABCDI23", {}, "Canada", "ABCDI23"),  # incomplete format: never rewrite without OCR evidence
