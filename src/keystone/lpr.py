@@ -358,6 +358,20 @@ PLATE_FORMATS: dict[str, PlateFormat] = {
             ),
         ),
     ),
+    # Common Canadian provincial serial layouts (Ontario passenger AAAA123, Ontario commercial
+    # AA12345, legacy/provincial AAA123, 7-char AAA1234, Quebec 123AAA / A12AAA, BC AA123A).
+    # Kept incomplete (like "us") so vanity/diplomatic plates require OCR beam/vote evidence.
+    "ca": PlateFormat(
+        key="ca",
+        regions=frozenset({"Canada"}),
+        patterns=(
+            re.compile(
+                r"[A-Z]{4}[0-9]{3}|[A-Z]{2}[0-9]{5}|[A-Z]{3}[0-9]{3,4}|"
+                r"[0-9]{3}[A-Z]{3}|[A-Z][0-9]{2}[A-Z]{3}|[A-Z]{2}[0-9]{3}[A-Z]"
+            ),
+        ),
+        max_chars=7,
+    ),
     # Germany, Fahrzeug-Zulassungsverordnung (FZV):
     # https://www.gesetze-im-internet.de/fzv_2023/
     "de": PlateFormat(
