@@ -2053,6 +2053,25 @@ def test_default_us_behaviour(text, beams, region, expected):
     assert lpr_mod.aggregate_plate_reads([read]).text == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "beams", "region", "expected"),
+    [
+        ("ABCD234", {"ABC0234": 0.895}, "", "ABCD234"),  # Ontario AAAA123 preserved even with us enabled
+        ("AB0D123", {"ABCD123": 0.895}, "Canada", "ABCD123"),  # Ontario letter slot 0->C/O/D fixed with evidence
+        ("ABCDI23", {"ABCD123": 0.895}, "Canada", "ABCD123"),  # Ontario digit slot I->1 fixed with evidence
+        ("AA1B345", {"AA18345": 0.895}, "Canada", "AA18345"),  # Ontario commercial AA12345
+        ("ABCDI23", {}, "Canada", "ABCDI23"),  # incomplete format: never rewrite without OCR evidence
+        ("1ABC234", {"1AB0234": 0.895}, "United States", "1ABC234"),  # US plate stays valid under [ca, us]
+    ],
+)
+def test_canadian_format_behaviour(text, beams, region, expected):
+    formats = lpr_mod.resolve_plate_formats(["ca", "us"])
+    read = _plate(text, 0.9, None)
+    read.candidates = [(text, 0.9), *beams.items()]
+    read.region, read.region_confidence = region, (0.99 if region else 0.0)
+    assert lpr_mod.aggregate_plate_reads([read], formats).text == expected
+
+
 def test_format_fix_keeps_the_ai_port_lock():
     """Unanimous reads keep their corroborated confidence after the format fix."""
     reads = [_regional("BA0123", alt={2: ("O", 0.05)}, vid=7) for _ in range(3)]
