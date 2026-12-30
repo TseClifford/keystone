@@ -627,6 +627,9 @@ class _FlvTagReader:
     a VPS, and the sets then arrive only in-band with each keyframe. Such a sequence header is held
     until a keyframe supplies them; frames before that keyframe are dropped, as are Enhanced RTMP
     packets that carry no picture (colour metadata, sequence end).
+
+    One reader serves every FFmpeg process of a relay: keyframes that supply no sets are counted
+    until a complete configuration arrives, across repeated incomplete headers and reconnects.
     """
 
     def __init__(self, *, hevc: bool) -> None:
@@ -656,9 +659,9 @@ class _FlvTagReader:
         if packet_type == _EX_SEQUENCE_START:
             if ubnt_hevc_config(body[5:-4]) is not None:
                 self._held_sequence = None
+                self._keyframes_without_sets = 0
                 return header, body
             self._held_sequence = header, body[:-4]
-            self._keyframes_without_sets = 0
         elif packet_type not in (_EX_CODED_FRAMES, _EX_CODED_FRAMES_X):
             return None
         elif self._held_sequence is None:
@@ -673,6 +676,7 @@ class _FlvTagReader:
                     raise _HevcParameterSetsMissing("H.265 stream carries no VPS, SPS and PPS")
                 return None
             self._held_sequence = None
+            self._keyframes_without_sets = 0
             self._next = header, body
             ts_ms = int.from_bytes(sequence_header[4:7], "big") | sequence_header[7] << 24
             tag = build_flv_tag(_FLV_VIDEO, held[:5] + hvcc, ts_ms, extended=False)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import struct
 from pathlib import Path
 from types import SimpleNamespace
@@ -188,18 +189,101 @@ async def test_tag_reader_holds_an_incomplete_sequence_header_until_a_keyframe_c
         await reader.read()
 
 
-async def test_tag_reader_gives_up_on_a_stream_without_parameter_sets():
+WITHOUT_VPS = _tag(9, _sequence(SPS, PPS))
+LONE_IDR = _tag(9, _frame(IDR, key=True, cts=0))
+
+
+@pytest.mark.parametrize("repeat_header", [False, True])
+async def test_tag_reader_gives_up_on_a_stream_without_parameter_sets(repeat_header):
     stream = asyncio.StreamReader()
-    stream.feed_data(_tag(9, _sequence(SPS, PPS)) + _tag(9, _frame(IDR, key=True, cts=0)) * 3)
+    stream.feed_data((WITHOUT_VPS + LONE_IDR) * 3 if repeat_header else WITHOUT_VPS + LONE_IDR * 3)
     reader = _tag_reader(stream)
-    assert [await reader.read() for _ in range(3)] == [None] * 3
+    before_third_keyframe = 5 if repeat_header else 3
+    assert [await reader.read() for _ in range(before_third_keyframe)] == [None] * before_third_keyframe
     with pytest.raises(aiport_flv._HevcParameterSetsMissing, match="no VPS, SPS and PPS"):
         await reader.read()
 
 
+@pytest.mark.parametrize("completed_by", ["header", "keyframe"])
+async def test_tag_reader_starts_counting_again_after_a_complete_configuration(completed_by):
+    complete = {
+        "header": _tag(9, _sequence(VPS, SPS, PPS)),
+        "keyframe": _tag(9, _frame(VPS, SPS, PPS, IDR, key=True, cts=0)),
+    }[completed_by]
+    stream = asyncio.StreamReader()
+    stream.feed_data((WITHOUT_VPS + LONE_IDR * 2 + complete) * 3)
+    stream.feed_eof()
+    reader = _tag_reader(stream)
+    forwarded = 0
+    with pytest.raises(asyncio.IncompleteReadError):
+        while True:
+            forwarded += await reader.read() is not None
+    assert forwarded == (3 if completed_by == "header" else 6)  # A keyframe follows the header it completes.
+
+
+async def test_relay_counts_keyframes_without_parameter_sets_across_reconnects(monkeypatch):
+    """Keyframes far apart, or a connection that keeps dropping, must not restart the copy forever."""
+    commands, readers = _fake_ffmpeg(monkeypatch, *[FLV_HEADER + WITHOUT_VPS + LONE_IDR] * 5)
+    relay = _relay("CAM_SLOW_GOP")
+    monkeypatch.setattr(aiport_flv, "_FIRST_KEYFRAME_TIMEOUT_SECONDS", 0.05)
+    relay.start()
+    try:
+        await _until(lambda: relay.avc_incompatible, timeout=8)
+        assert relay.unavailable and len(commands) == 3
+        assert "H.265 stream carries no VPS, SPS and PPS" in (relay.protect_avc_error or "")
+    finally:
+        await relay.stop()
+
+
+async def test_first_keyframe_deadline_covers_dropped_h265_tags(monkeypatch):
+    """Frames dropped while no configuration is complete must not keep a dead stream open."""
+    commands, readers = _fake_ffmpeg(monkeypatch, FLV_HEADER + WITHOUT_VPS)
+    monkeypatch.setattr(aiport_flv, "_FIRST_KEYFRAME_TIMEOUT_SECONDS", 0.2)
+    relay = _relay("CAM_NO_KEYFRAME")
+    inter = _tag(9, _frame(TRAIL, key=False))
+    relay.start()
+    try:
+        async with asyncio.timeout(3):
+            while "no first video keyframe" not in (relay.last_error or ""):
+                if readers:
+                    readers[0].feed_data(inter)
+                await asyncio.sleep(0.01)
+        assert not relay.avc_incompatible
+    finally:
+        await relay.stop()
+
+
+@pytest.mark.parametrize("vaapi_fails", [False, True])
+@pytest.mark.parametrize("source", ["no-parameter-sets", "unsupported-codec"])
+async def test_h265_fallback_reports_by_use(monkeypatch, caplog, source, vaapi_fails):
+    """Local analysis falls back without a recording warning; Protect gets the specific reason."""
+    no_sets = source == "no-parameter-sets"
+    output = FLV_HEADER + WITHOUT_VPS + LONE_IDR * 3 if no_sets else FLV_HEADER + _tag(9, b"\x90vp09" + bytes(8))
+    _fake_ffmpeg(monkeypatch, output)
+    transcode = VaapiTranscode("/dev/dri/renderD128", False, 26) if vaapi_fails else None
+    relay = _relay("CAM_LOCAL", vaapi_transcode=transcode, local_only=True, local_consumers_wanted=lambda: True)
+    relay.remove_channel("video1")
+    caplog.set_level("INFO", logger="keystone.aiport_flv")
+    local = relay.subscribe_local()
+    try:
+        await _until(lambda: relay.unavailable)
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert "direct RTSP for local consumers" in relay.last_error
+        assert "live view and recording" not in relay.last_error and relay.protect_avc_error is None
+
+        relay.set_channel("video1", "tcp://127.0.0.1:9", "CAM_LOCAL_0")
+        expected = "cannot pass this H.265 stream through" if no_sets else "require H.264 (AVC) or H.265 (HEVC)"
+        assert expected in relay.protect_avc_error
+        assert ("Re-encoding the camera stream to H.264 with VA-API failed" in relay.protect_avc_error) == vaapi_fails
+        assert ("no VPS, SPS and PPS" in relay.protect_avc_error) == no_sets
+    finally:
+        local.close()
+        await relay.stop()
+
+
 @pytest.mark.parametrize("transcode", [None, VaapiTranscode("/dev/dri/renderD128", False, 26)])
 async def test_relay_stops_copying_h265_that_never_sends_parameter_sets(monkeypatch, caplog, transcode):
-    without_vps = FLV_HEADER + _tag(9, _sequence(SPS, PPS)) + _tag(9, _frame(IDR, key=True, cts=0)) * 3
+    without_vps = FLV_HEADER + WITHOUT_VPS + LONE_IDR * 3
     commands, _ = _fake_ffmpeg(monkeypatch, without_vps, without_vps, without_vps)
     relay = _relay("CAM_NO_VPS", vaapi_transcode=transcode)
     caplog.set_level("INFO", logger="keystone.aiport_flv")
