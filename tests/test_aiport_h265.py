@@ -21,7 +21,8 @@ from keystone.aiport_flv import (
     build_flv_tag,
     encode_amf0_object,
     hevc_packet_type,
-    hvcc_with_inband_parameter_sets,
+    hevc_sps_dimensions,
+    hvcc_with_parameter_sets,
     ubnt_hevc_config,
     ubnt_hevc_frame,
 )
@@ -159,12 +160,80 @@ def test_ubnt_hevc_frame_keeps_frame_type_and_composition_time():
 
 
 def test_hvcc_takes_missing_parameter_sets_from_a_keyframe():
-    hvcc = _hvcc(SPS, PPS)
-    assert hvcc_with_inband_parameter_sets(hvcc, _nalus(IDR)) is None
-    assert hvcc_with_inband_parameter_sets(hvcc, _nalus(VPS, SPS, PPS, IDR)) == _hvcc(VPS, SPS, PPS)
-    # A keyframe's own sets replace the configuration's.
-    newer_sps = bytes([33 << 1, 1]) + b"new"
-    assert hvcc_with_inband_parameter_sets(hvcc, _nalus(VPS, newer_sps)) == _hvcc(VPS, newer_sps, PPS)
+    def completed(*nals: bytes) -> bytes | None:
+        sets = aiport_flv._inband_hevc_parameter_sets(_frame(*nals, key=True, cts=0), 1)
+        return hvcc_with_parameter_sets(_hvcc(SPS, PPS), sets)
+
+    assert completed(IDR) is None
+    assert completed(VPS, SPS, PPS, IDR) == _hvcc(VPS, SPS, PPS)
+    # The keyframe's sets replace the header's.
+    newer_sps = SPS + b"-2"
+    assert completed(VPS, newer_sps) == _hvcc(VPS, newer_sps, PPS)
+
+
+# SPS NAL units produced by libx265 at the given sizes; they include emulation-prevention bytes.
+SPS_640x360 = bytes.fromhex("42010101600000030090000003000003003fa00502016965959a4932bc05a020000003002000000300a1")
+SPS_1920x1080 = bytes.fromhex(
+    "420101016000000300900000030000030078a003c08010e596566924caf016808000000300800000030284"
+)
+SPS_3200x1800_3_LAYERS = bytes.fromhex(
+    "4201040160000003009000000300000300960000a00190200709659594aca565924caf0168080000030008000003002840"
+)
+SPS_642x362_422 = bytes.fromhex(
+    "4201010408000003009d0800000300003fb005120171c93e5959a4932bc05a020000030002000003000a10"
+)
+
+
+@pytest.mark.parametrize(
+    ("sps", "expected"),
+    [
+        (SPS_640x360, (640, 360)),
+        (SPS_1920x1080, (1920, 1080)),
+        (SPS_3200x1800_3_LAYERS, (3200, 1800)),
+        (SPS_642x362_422, (642, 362)),
+        (SPS_640x360[:12], None),
+        (PPS, None),
+        (b"", None),
+    ],
+)
+def test_hevc_sps_dimensions(sps, expected):
+    assert hevc_sps_dimensions(sps) == expected
+
+
+async def test_relay_reconnects_once_when_the_h265_picture_size_changes(monkeypatch):
+    """Protect sets up live view from the configuration sent at connect, as for H.264."""
+    small, large = (_tag(9, _sequence(VPS, sps, PPS)) for sps in (SPS_640x360, SPS_1920x1080))
+    same_size, resized = (
+        _tag(9, _frame(VPS, sps, PPS, IDR, key=True, cts=0)) for sps in (SPS_640x360, SPS_1920x1080)
+    )
+    commands, readers = _fake_ffmpeg(
+        monkeypatch, FLV_HEADER + small + same_size * 2 + resized, FLV_HEADER + large + resized
+    )
+    server, port, received = await _capture_server()
+    relay = _relay("CAM_RESIZE", port=port)
+    relay.start()
+    try:
+        await _until(lambda: len(commands) == 2 and relay._sinks["video1"].writer is not None)
+        readers[1].feed_data(resized)
+        await _until(lambda: ubnt_hevc_config(_hvcc(VPS, SPS_1920x1080, PPS)) in received)
+        readers[1].feed_data(same_size)  # A stream that keeps switching reconnects at most once a minute.
+        await asyncio.sleep(0.1)
+        assert len(commands) == 2
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_tag_reader_uses_parameter_sets_sent_ahead_of_their_keyframe():
+    sets = [_tag(9, _frame(nal, key=False)) for nal in (VPS, SPS)]
+    keyframe = _tag(9, _frame(IDR, key=True, cts=0), 80)
+    stream = asyncio.StreamReader()
+    stream.feed_data(_tag(9, _sequence(PPS)) + b"".join(sets) + keyframe)
+    stream.feed_eof()
+    reader = _tag_reader(stream)
+    tags = [b"".join(tag) if tag else None for tag in [await reader.read() for _ in range(5)]]
+    assert tags == [None, None, None, _tag(9, _sequence(VPS, SPS, PPS)), keyframe]
 
 
 async def test_tag_reader_holds_an_incomplete_sequence_header_until_a_keyframe_completes_it():
@@ -204,11 +273,12 @@ async def test_tag_reader_gives_up_on_a_stream_without_parameter_sets(repeat_hea
         await reader.read()
 
 
-@pytest.mark.parametrize("completed_by", ["header", "keyframe"])
+@pytest.mark.parametrize("completed_by", ["header", "keyframe", "h264-header"])
 async def test_tag_reader_starts_counting_again_after_a_complete_configuration(completed_by):
     complete = {
         "header": _tag(9, _sequence(VPS, SPS, PPS)),
         "keyframe": _tag(9, _frame(VPS, SPS, PPS, IDR, key=True, cts=0)),
+        "h264-header": _tag(9, AVC_SEQUENCE),
     }[completed_by]
     stream = asyncio.StreamReader()
     stream.feed_data((WITHOUT_VPS + LONE_IDR * 2 + complete) * 3)
@@ -218,18 +288,18 @@ async def test_tag_reader_starts_counting_again_after_a_complete_configuration(c
     with pytest.raises(asyncio.IncompleteReadError):
         while True:
             forwarded += await reader.read() is not None
-    assert forwarded == (3 if completed_by == "header" else 6)  # A keyframe follows the header it completes.
+    assert forwarded == (6 if completed_by == "keyframe" else 3)  # A keyframe follows the header it completes.
 
 
 async def test_relay_counts_keyframes_without_parameter_sets_across_reconnects(monkeypatch):
     """Keyframes far apart, or a connection that keeps dropping, must not restart the copy forever."""
     commands, readers = _fake_ffmpeg(monkeypatch, *[FLV_HEADER + WITHOUT_VPS + LONE_IDR] * 5)
     relay = _relay("CAM_SLOW_GOP")
-    monkeypatch.setattr(aiport_flv, "_FIRST_KEYFRAME_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(aiport_flv, "_FIRST_KEYFRAME_TIMEOUT_SECONDS", 0.5)
     relay.start()
     try:
-        await _until(lambda: relay.avc_incompatible, timeout=8)
-        assert relay.unavailable and len(commands) == 3
+        await _until(lambda: relay.unavailable, timeout=8)
+        assert relay.avc_incompatible and len(commands) == 3
         assert "H.265 stream carries no VPS, SPS and PPS" in (relay.protect_avc_error or "")
     finally:
         await relay.stop()
@@ -290,8 +360,8 @@ async def test_relay_stops_copying_h265_that_never_sends_parameter_sets(monkeypa
     relay.start()
     try:
         if transcode is None:
-            await _until(lambda: relay.avc_incompatible)
-            assert relay.unavailable and len(commands) == 1
+            await _until(lambda: relay.unavailable)
+            assert relay.avc_incompatible and len(commands) == 1
             assert "H.265 stream carries no VPS, SPS and PPS" in (relay.last_error or "")
             assert "main stream encoding to H.264" in (relay.last_error or "")
         else:
@@ -384,7 +454,7 @@ async def test_relay_falls_back_when_the_source_is_not_h264_or_h265(monkeypatch,
     relay.start()
     try:
         if transcode is None:
-            await _until(lambda: relay.avc_incompatible)
+            await _until(lambda: relay.unavailable)
             assert "H.264 (AVC) or H.265 (HEVC)" in (relay.last_error or "")
             assert len(commands) == 1
         else:
@@ -515,6 +585,36 @@ async def test_camera_alarm_leaves_an_h265_relay_on_frame_detection(tmp_path: Pa
     finally:
         if local is not None:
             local.close()
+        await service._stop_motion_listener(cam)
+        await relay.stop()
+
+
+@pytest.mark.parametrize("codec", ["h265", "h264"])
+async def test_an_ambiguous_alarm_source_is_forgotten_for_either_codec(tmp_path: Path, monkeypatch, codec):
+    service, cam = _motion_camera(tmp_path, monkeypatch, asyncio.Queue())
+    ambiguous = asyncio.Event()
+
+    async def listen(_endpoint, observed, *, on_status, **_kwargs):
+        on_status("subscribed")
+        await ambiguous.wait()
+        on_status("ambiguous-source")
+        await observed(None, None)
+
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    service.store.set_motion_source(cam.device_id, True)
+    cam.camera_motion_selected = cam.motion_video.enabled = True
+    sequence = _sequence(VPS, SPS, PPS) if codec == "h265" else AVC_SEQUENCE
+    _fake_ffmpeg(monkeypatch, FLV_HEADER + _tag(9, sequence))
+    service._start_motion_listener(cam)
+    relay = cam.relay = service._create_camera_relay(cam)
+    local = relay.subscribe_local()
+    try:
+        await _until(lambda: relay._avc_sequence is not None)
+        ambiguous.set()
+        await _until(lambda: not service.store.state["motion_alarm_cameras"])
+        assert not cam.camera_motion_selected
+    finally:
+        local.close()
         await service._stop_motion_listener(cam)
         await relay.stop()
 

@@ -586,17 +586,57 @@ def ubnt_hevc_frame(data: bytes, packet_type: int) -> bytes:
     return head + b"\x00\x00\x00" + data[5:]
 
 
-def hvcc_with_inband_parameter_sets(hvcc: bytes, nalus: bytes) -> bytes | None:
-    """Return ``hvcc`` with the VPS, SPS and PPS of a keyframe's NAL units, or None if still incomplete."""
-    sets = _hvcc_parameter_sets(hvcc)
+def _inband_hevc_parameter_sets(data: bytes, packet_type: int) -> dict[int, list[bytes]]:
+    """Return the VPS, SPS and PPS in an Enhanced RTMP H.265 coded-frames tag body, by NAL unit type."""
     found: dict[int, list[bytes]] = {}
     try:
-        for start, end, _ in _avc_nal_units(nalus, 0, len(nalus), 4):
-            if (nal_type := (nalus[start + 4] >> 1) & 0x3F) in _HEVC_PARAMETER_SETS:
-                found.setdefault(nal_type, []).append(nalus[start + 4:end])
+        for start, end, _ in _avc_nal_units(data, 8 if packet_type == _EX_CODED_FRAMES else 5, len(data), 4):
+            if (nal_type := (data[start + 4] >> 1) & 0x3F) in _HEVC_PARAMETER_SETS:
+                found.setdefault(nal_type, []).append(data[start + 4:end])
     except ValueError:
+        return {}
+    return found
+
+
+def hevc_sps_dimensions(sps: bytes) -> tuple[int, int] | None:
+    """Return the cropped (width, height) coded by an H.265 SPS NAL unit, or None if unparsable."""
+    if len(sps) < 4 or (sps[0] >> 1) & 0x3F != 33:
         return None
-    sets.update(found)
+    try:
+        reader = _RbspReader(_nal_to_rbsp(sps[2:]))
+        reader.bits(4)  # sps_video_parameter_set_id
+        sub_layers = reader.bits(3)  # sps_max_sub_layers_minus1
+        reader.bits(1)  # sps_temporal_id_nesting_flag
+        reader.bits(96)  # General profile, tier and level
+        present = [(reader.bits(1), reader.bits(1)) for _ in range(sub_layers)]
+        if sub_layers:
+            reader.bits(2 * (8 - sub_layers))
+        for has_profile, has_level in present:
+            reader.bits(88 * has_profile + 8 * has_level)
+        reader.ue()  # sps_seq_parameter_set_id
+        chroma_format_idc = reader.ue()
+        if chroma_format_idc > 3:
+            return None
+        if chroma_format_idc == 3:
+            reader.bits(1)  # separate_colour_plane_flag
+        width, height = reader.ue(), reader.ue()
+        if reader.bits(1):  # conformance_window_flag
+            left, right, top, bottom = reader.ue(), reader.ue(), reader.ue(), reader.ue()
+            width -= (left + right) * (2 if chroma_format_idc in (1, 2) else 1)
+            height -= (top + bottom) * (2 if chroma_format_idc == 1 else 1)
+    except (IndexError, ValueError):
+        return None
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def _hevc_dimensions(sets: dict[int, list[bytes]]) -> tuple[int, int] | None:
+    """Return the picture size of the first SPS in H.265 parameter sets keyed by NAL unit type."""
+    return hevc_sps_dimensions(sets[33][0]) if sets.get(33) else None
+
+
+def hvcc_with_parameter_sets(hvcc: bytes, inband: dict[int, list[bytes]]) -> bytes | None:
+    """Return ``hvcc`` with in-band VPS, SPS and PPS NAL units added, or None if still incomplete."""
+    sets = _hvcc_parameter_sets(hvcc) | inband
     if len(hvcc) < 23 or not all(sets.get(nal_type) for nal_type in _HEVC_PARAMETER_SETS):
         return None
     out = bytearray(hvcc[:22]) + bytes([len(_HEVC_PARAMETER_SETS)])
@@ -640,6 +680,7 @@ class _FlvTagReader:
         """Read a new FFmpeg process's output through ``read_exactly``, which applies the timeouts."""
         self._read_exactly = read_exactly
         self._held_sequence: tuple[bytes, bytes] | None = None  # Tag header and body
+        self._early_sets: dict[int, list[bytes]] = {}  # Parameter sets sent ahead of their keyframe
         self._next: tuple[bytes, bytes] | None = None
 
     async def read(self) -> tuple[bytes, bytes] | None:
@@ -655,33 +696,41 @@ class _FlvTagReader:
         body = await self._read_exactly(size + 4)
         packet_type = hevc_packet_type(body) if self._hevc and header[0] == _FLV_VIDEO and size >= 5 else None
         if packet_type is None:
+            if header[0] == _FLV_VIDEO and body[:2] == b"\x17\x00":  # A complete H.264 configuration
+                self._configured()
             return header, body
         if packet_type == _EX_SEQUENCE_START:
             if ubnt_hevc_config(body[5:-4]) is not None:
-                self._held_sequence = None
-                self._keyframes_without_sets = 0
+                self._configured()
                 return header, body
             self._held_sequence = header, body[:-4]
-        elif packet_type not in (_EX_CODED_FRAMES, _EX_CODED_FRAMES_X):
+            self._early_sets = {}
             return None
-        elif self._held_sequence is None:
+        if packet_type not in (_EX_CODED_FRAMES, _EX_CODED_FRAMES_X):
+            return None
+        if self._held_sequence is None:
             return header, body
-        elif body[0] & 0x70 == 0x10:
-            sequence_header, held = self._held_sequence
-            nalus = body[8 if packet_type == _EX_CODED_FRAMES else 5:-4]
-            hvcc = hvcc_with_inband_parameter_sets(held[5:], nalus)
-            if hvcc is None:
-                self._keyframes_without_sets += 1
-                if self._keyframes_without_sets >= _HEVC_PARAMETER_SET_KEYFRAMES:
-                    raise _HevcParameterSetsMissing("H.265 stream carries no VPS, SPS and PPS")
-                return None
-            self._held_sequence = None
-            self._keyframes_without_sets = 0
-            self._next = header, body
-            ts_ms = int.from_bytes(sequence_header[4:7], "big") | sequence_header[7] << 24
-            tag = build_flv_tag(_FLV_VIDEO, held[:5] + hvcc, ts_ms, extended=False)
-            return tag[:11], tag[11:]
-        return None
+
+        self._early_sets |= _inband_hevc_parameter_sets(body[:-4], packet_type)
+        if body[0] & 0x70 != 0x10:
+            return None
+        sequence_header, held = self._held_sequence
+        hvcc = hvcc_with_parameter_sets(held[5:], self._early_sets)
+        if hvcc is None:
+            self._keyframes_without_sets += 1
+            if self._keyframes_without_sets >= _HEVC_PARAMETER_SET_KEYFRAMES:
+                raise _HevcParameterSetsMissing("H.265 stream carries no VPS, SPS and PPS")
+            return None
+        self._configured()
+        self._next = header, body
+        ts_ms = int.from_bytes(sequence_header[4:7], "big") | sequence_header[7] << 24
+        tag = build_flv_tag(_FLV_VIDEO, held[:5] + hvcc, ts_ms, extended=False)
+        return tag[:11], tag[11:]
+
+    def _configured(self) -> None:
+        """Forget the incomplete configuration once the stream has sent a complete one."""
+        self._held_sequence = None
+        self._keyframes_without_sets = 0
 
 
 def strip_avc_aux_nalus(data: bytes, *, nal_length_size: int = 4) -> bytes | None:
@@ -2335,7 +2384,7 @@ class FlvStreamRelay:
                 ):
                     if hevc_packet is not None:
                         cached_avc_seq = ubnt_hevc_config(data[5:])
-                        sequence_dims = None
+                        sequence_dims = _hevc_dimensions(_hvcc_parameter_sets(data[5:]))
                         if not self.hevc:
                             self.hevc = True
                             if self._on_hevc is not None:
@@ -2409,7 +2458,10 @@ class FlvStreamRelay:
                     # ignores later in-band SPS changes. Sources that ramp resolution at startup
                     # (e.g. Nest WebRTC through Scrypted, 640x360 -> 1920x1080) would otherwise
                     # leave live view failing until the next reconnect, while recording continues.
-                    inband_dims = inband_sps_dimensions(data, nal_length_size=avc_nal_length_size)
+                    if hevc_packet is not None:
+                        inband_dims = _hevc_dimensions(_inband_hevc_parameter_sets(data, hevc_packet))
+                    else:
+                        inband_dims = inband_sps_dimensions(data, nal_length_size=avc_nal_length_size)
                     if inband_dims is not None and inband_dims != sequence_dims:
                         last = self._last_format_restart_mono
                         if last is None or now_mono - last >= _FORMAT_RESTART_MIN_INTERVAL_SECONDS:

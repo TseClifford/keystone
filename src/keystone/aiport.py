@@ -3448,6 +3448,10 @@ class AiPortService:
             nonlocal last_notice_ms
             if not self._is_current(epoch) or not self._camera_active(cam):
                 return False
+            if cam.relays_hevc and cam.motion_subscription == "ambiguous-source":
+                # Frames already drive detection. Forget the saved choice so H.264 doesn't restore it.
+                self.store.set_motion_source(normalize_camera_id(cam.device_id), False)
+                return active is None
             if active is None and not cam.camera_motion_selected and cam.motion_subscription != "subscribed":
                 return False  # The listener starts unknown, before it has seen any property.
             _, stream_ms, receipt_ms = self._motion_clocks(cam)
