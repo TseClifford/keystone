@@ -109,6 +109,12 @@ def _relay(device_id: str, *, port: int = 9, **kwargs) -> FlvStreamRelay:
     )
 
 
+def _tag_reader(stream: asyncio.StreamReader) -> aiport_flv._FlvTagReader:
+    reader = aiport_flv._FlvTagReader(hevc=True)
+    reader.start(stream.readexactly)
+    return reader
+
+
 async def _capture_server() -> tuple[asyncio.Server, int, bytearray]:
     received = bytearray()
 
@@ -174,7 +180,7 @@ async def test_tag_reader_holds_an_incomplete_sequence_header_until_a_keyframe_c
         + keyframe + inter + complete
     )
     stream.feed_eof()
-    reader = aiport_flv._FlvTagReader(stream, hevc=True)
+    reader = _tag_reader(stream)
     # Each tag the reader drops or holds comes back as None, so the relay can recheck demand.
     tags = [b"".join(tag) if tag else None for tag in [await reader.read() for _ in range(8)]]
     assert tags == [None, None, audio, None, _tag(9, _sequence(VPS, SPS, PPS), 0), keyframe, inter, complete]
@@ -185,7 +191,7 @@ async def test_tag_reader_holds_an_incomplete_sequence_header_until_a_keyframe_c
 async def test_tag_reader_gives_up_on_a_stream_without_parameter_sets():
     stream = asyncio.StreamReader()
     stream.feed_data(_tag(9, _sequence(SPS, PPS)) + _tag(9, _frame(IDR, key=True, cts=0)) * 3)
-    reader = aiport_flv._FlvTagReader(stream, hevc=True)
+    reader = _tag_reader(stream)
     assert [await reader.read() for _ in range(3)] == [None] * 3
     with pytest.raises(aiport_flv._HevcParameterSetsMissing, match="no VPS, SPS and PPS"):
         await reader.read()
