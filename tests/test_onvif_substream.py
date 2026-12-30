@@ -359,9 +359,15 @@ async def test_discover_onvif_substream_media2_and_port_fallback():
 _PAIRED = "rtsp://admin:pw@127.0.0.1/a/main"
 
 
-def _onvif_profile(token: str, encoding: str, width: int, path: str, source: str = "srcA") -> tuple[str, str, str]:
-    """One profile of a dual-service camera: ``(token, path its stream URI has, Profiles element)``."""
-    video_source = f"<VideoSource><SourceToken>{source}</SourceToken></VideoSource>" if source else ""
+def _onvif_profile(
+    token: str, encoding: str, width: int, path: str, source: str = "srcA", *, config: str = ""
+) -> tuple[str, str, str]:
+    """One profile of a dual-service camera: ``(token, path its stream URI has, Profiles element)``.
+
+    ``config`` is the token of the video source configuration, which is not a source token.
+    """
+    named = f"<SourceToken>{source}</SourceToken>" if source else ""
+    video_source = f'<VideoSource token="{config}">{named}</VideoSource>' if source or config else ""
     return token, path, (
         f'<Profiles token="{token}"><Configurations>{video_source}'
         f"<VideoEncoder><Encoding>{encoding}</Encoding>"
@@ -465,6 +471,34 @@ async def _discover_path(media1, media2, *, allow_h265: bool, main_width: int = 
             [_onvif_profile("b_alias", "H265", 2560, "a/main", "srcB"), _A_SUB_H264],
             None,
             id="services-disagree-on-the-paired-source",
+        ),
+        pytest.param(
+            [_A_MAIN], [_onvif_profile("b_sub", "H264", 1280, "b/sub", "", config="srcA")], None,
+            id="other-camera-h264-configuration-has-the-paired-source-token",
+        ),
+        pytest.param(
+            [_A_MAIN], [_onvif_profile("b_sub", "H265", 1280, "b/sub", "", config="srcA")], None,
+            id="other-camera-h265-configuration-has-the-paired-source-token",
+        ),
+        pytest.param(
+            [_onvif_profile("main", "H265", 2560, "a/main", "", config="srcB")], [_B_SUB_H264, _B_SUB_H265], None,
+            id="paired-configuration-has-the-other-source-token",
+        ),
+        pytest.param(
+            [_onvif_profile("main", "H265", 2560, "a/main", "", config="cfg")],
+            [_onvif_profile("b_sub", "H264", 1280, "b/sub", "", config="cfg")],
+            None,
+            id="services-reuse-a-configuration-token",
+        ),
+        pytest.param(
+            [_onvif_profile("main", "H265", 2560, "a/main", config="srcB")],
+            [_B_SUB_H264, _onvif_profile("a_sub", "H264", 640, "a/sub", config="srcB")],
+            "a/sub",
+            id="source-token-wins-over-a-colliding-configuration-token",
+        ),
+        pytest.param(
+            [_A_MAIN], [_onvif_profile("a_sub", "H264", 640, "b/sub"), _B_SUB_H264], None,
+            id="substream-is-also-the-other-camera's",
         ),
         pytest.param([_B_MAIN, _B_SUB_H265], None, None, id="other-camera-h265-on-media1-alone"),
         pytest.param(None, [_B_MAIN, _B_SUB_H265], None, id="other-camera-h265-on-media2-alone"),

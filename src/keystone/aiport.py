@@ -2843,9 +2843,9 @@ class AiPortService:
         if sub is None:
             return False
 
-        # Probe the substream relay for a valid H.264 sequence header + keyframe before
-        # moving video2/video3 off cam.relay so single-session or non-H.264 substreams
-        # never black out live view.
+        # Probe the substream relay for a valid sequence header + keyframe (H.264, or H.265 with
+        # h265_passthrough) before moving video2/video3 off cam.relay so single-session or
+        # unsupported substreams never black out live view.
         async with self._cameras_lock:
             if (
                 self._stopping

@@ -15,6 +15,7 @@ import os
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from dataclasses import dataclass
 from xml.sax.saxutils import escape as _xml_escape
 
@@ -44,7 +45,8 @@ class OnvifProfile:
     height: int
     fps: int
     bitrate_kbps: int
-    source_token: str = ""
+    source_token: str = ""  # SourceToken, or the source configuration's own token when there is none
+    named_source: str = ""  # SourceToken only: configuration tokens can repeat across services
     media_ns: str = _TRT_NS
 
 
@@ -255,7 +257,7 @@ def _parse_profiles(xml_text: str, media_ns: str) -> list[OnvifProfile]:
         if vec is None:
             continue
 
-        source_token = ""
+        source_token = named_source = ""
         vsc = next(
             (
                 sub
@@ -267,10 +269,9 @@ def _parse_profiles(xml_text: str, media_ns: str) -> list[OnvifProfile]:
         if vsc is not None:
             for item in vsc.iter():
                 if _local_name(item.tag) == "SourceToken" and item.text and item.text.strip():
-                    source_token = item.text.strip()
+                    named_source = item.text.strip()
                     break
-            if not source_token:
-                source_token = vsc.attrib.get("token", "").strip()
+            source_token = named_source or vsc.attrib.get("token", "").strip()
 
         encoding = ""
         width = height = fps = bitrate = 0
@@ -312,6 +313,7 @@ def _parse_profiles(xml_text: str, media_ns: str) -> list[OnvifProfile]:
                     fps=fps,
                     bitrate_kbps=bitrate,
                     source_token=source_token,
+                    named_source=named_source,
                     media_ns=media_ns,
                 )
             )
@@ -707,27 +709,29 @@ async def _discover_on_port(
                 uri_cache[key] = _build_rtsp_url(raw_uri, main_parsed)
         return uri_cache[key]
 
-    async def match_sources(profiles: list[OnvifProfile]) -> tuple[set[str], set[str]]:
+    async def match_sources(sources: list[tuple[str, OnvifProfile]]) -> tuple[set[str], set[str]]:
         """Return the sources that serve the paired stream, and those with a stream that can't be read.
 
         Stops once the paired stream's source is ambiguous.
         """
         matched: set[str] = set()
         unread: set[str] = set()
-        for profile in profiles:
+        for source, profile in sources:
             url = await profile_url(profile)
             if url is None:
-                unread.add(profile.source_token)
+                unread.add(source)
             elif _same_stream_target(url, stream_url):
-                matched.add(profile.source_token)
+                matched.add(source)
                 if "" in matched or len(matched) > 1:
                     break
         return matched, unread
 
-    async def first_substream(candidates: list[OnvifProfile]) -> OnvifSubstream | None:
+    async def first_substream(
+        candidates: list[OnvifProfile], excluded: Iterable[str] = ()
+    ) -> OnvifSubstream | None:
         for profile in candidates:
             url = await profile_url(profile)
-            if url and not _same_stream_target(url, stream_url):
+            if url and not any(_same_stream_target(url, other) for other in (stream_url, *excluded)):
                 return OnvifSubstream(
                     url=url,
                     profile_token=profile.token,
@@ -741,8 +745,9 @@ async def _discover_on_port(
     # The first service that lists profiles is trusted as before: the paired stream is matched to
     # a source only when that service names several, and an H.264 sub-stream found there is
     # returned at once. Any other sub-stream (H.265, or one that takes both services, since each
-    # can list a different camera) must come from the one named source that serves the paired
-    # stream across every profile listed, so another camera's stream is never attached.
+    # can list a different camera) must come from the one source that serves the paired stream
+    # across every profile listed, by SourceToken: another camera's configuration can have the same
+    # token as this camera's source. So another camera's stream is never attached.
     profiles: list[OnvifProfile] = []
     for media_url, media_ns, req_body in media_attempts:
         try:
@@ -772,7 +777,7 @@ async def _discover_on_port(
 
         eligible = found
         if len({p.source_token for p in found}) > 1:
-            paired_sources, _ = await match_sources(found)
+            paired_sources, _ = await match_sources([(p.source_token, p) for p in found])
             if "" in paired_sources or len(paired_sources) > 1:
                 return True, None
             eligible = [p for p in found if p.source_token in paired_sources]
@@ -783,12 +788,17 @@ async def _discover_on_port(
     if not select_substream_profiles(profiles, main_width=main_width, allow_h265=allow_h265):
         return bool(profiles), None
     # A stream that can't be read might be the paired one, so it has to be the matched source's.
-    paired_sources, unread = await match_sources(profiles)
+    paired_sources, unread = await match_sources([(p.named_source, p) for p in profiles])
     if "" in paired_sources or len(paired_sources) != 1 or not unread <= paired_sources:
         return True, None
-    eligible = [p for p in profiles if p.source_token in paired_sources]
+    # A stream that another source also lists can't be told apart from that camera's.
+    shared = [
+        url for p in profiles
+        if p.named_source and p.named_source not in paired_sources and (url := await profile_url(p))
+    ]
+    eligible = [p for p in profiles if p.named_source in paired_sources]
     candidates = select_substream_profiles(eligible, main_width=main_width, allow_h265=allow_h265)
-    return True, await first_substream(candidates)
+    return True, await first_substream(candidates, excluded=shared)
 
 
 async def discover_onvif_substream(
