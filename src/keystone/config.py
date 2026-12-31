@@ -469,6 +469,10 @@ class SttConfig:
     model_dir: str = ""  # Defaults to <state_dir>/models/<model> for ONNX; required for OpenVINO
     auto_download: bool = True
     language: str = ""  # "" / "auto" = detect per 30 s window, or an ISO code such as "en"
+    preferred_languages: list[str] = field(default_factory=list)  # Priority languages before falling back
+    preferred_language_margin: float = 0.15  # Log-prob slack favoring preferred_languages over other detections
+    vad_filter: bool = False  # openai only: send vad_filter=true (supported by Speaches / faster-whisper)
+    prompt: str = ""  # openai only: optional initial prompt for /v1/audio/transcriptions
     threads: int = 2
     base_url: str = ""  # openai backend, e.g. http://127.0.0.1:8000/v1
     api_key: str = ""
@@ -819,13 +823,21 @@ class Config:
 
     def validate_stt(self) -> None:
         """Normalize stt.* settings (raises ValueError on invalid values)."""
-        from .stt import STT_BACKENDS, normalize_stt_model, normalize_stt_quantization
+        from .stt import (
+            STT_BACKENDS,
+            normalize_stt_language,
+            normalize_stt_model,
+            normalize_stt_preferred_languages,
+            normalize_stt_quantization,
+        )
 
         stt = self.stt
         if isinstance(stt.enabled, str):
             stt.enabled = _as_bool(stt.enabled)
         if isinstance(stt.cuda_encoder, str):
             stt.cuda_encoder = _as_bool(stt.cuda_encoder)
+        if isinstance(stt.vad_filter, str):
+            stt.vad_filter = _as_bool(stt.vad_filter)
         stt.backend = (stt.backend or "onnx").strip().lower()
         if stt.backend not in STT_BACKENDS:
             raise ValueError(f"stt.backend must be one of {STT_BACKENDS} (got {stt.backend!r})")
@@ -836,7 +848,16 @@ class Config:
             raise ValueError("stt.model_dir is required when stt.backend is 'openvino'")
         elif stt.enabled and stt.backend == "openai" and not stt.base_url:
             raise ValueError("stt.base_url is required when stt.backend is 'openai'")
-        stt.language = (stt.language or "").strip().lower()
+        stt.language = normalize_stt_language(stt.language)
+        stt.preferred_languages = normalize_stt_preferred_languages(stt.preferred_languages)
+        margin_error = "stt.preferred_language_margin must be between 0 and 2"
+        try:
+            stt.preferred_language_margin = float(stt.preferred_language_margin)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(margin_error) from exc
+        if not 0.0 <= stt.preferred_language_margin <= 2.0:
+            raise ValueError(margin_error)
+        stt.prompt = (stt.prompt or "").strip()
         stt.threads = max(1, int(stt.threads))
         stt.timeout_seconds = float(stt.timeout_seconds)
         stt.max_audio_seconds = float(stt.max_audio_seconds)
@@ -1780,6 +1801,10 @@ def load_config(
         ("STT_MODEL_DIR", cfg.stt, "model_dir", str),
         ("STT_AUTO_DOWNLOAD", cfg.stt, "auto_download", _as_bool),
         ("STT_LANGUAGE", cfg.stt, "language", str),
+        ("STT_PREFERRED_LANGUAGES", cfg.stt, "preferred_languages", str),
+        ("STT_PREFERRED_LANGUAGE_MARGIN", cfg.stt, "preferred_language_margin", float),
+        ("STT_VAD_FILTER", cfg.stt, "vad_filter", _as_bool),
+        ("STT_PROMPT", cfg.stt, "prompt", str),
         ("STT_THREADS", cfg.stt, "threads", int),
         ("STT_BASE_URL", cfg.stt, "base_url", str),
         ("STT_API_KEY", cfg.stt, "api_key", str),

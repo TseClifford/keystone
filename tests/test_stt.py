@@ -872,6 +872,211 @@ async def test_openai_compatible_backend_posts_wav(tmp_path):
         await runner.cleanup()
 
 
+def test_stt_preferred_languages_vad_and_prompt_config(tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("KEYSTONE_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("KEYSTONE_DEVICE_ADVERTISE_IP", "127.0.0.1")
+
+    yaml_file = tmp_path / "stt_pref.yaml"
+    yaml_file.write_text(
+        "state_dir: %s\n"
+        "stt:\n"
+        "  enabled: true\n"
+        "  backend: openai\n"
+        "  base_url: http://127.0.0.1:8000/v1\n"
+        "  preferred_languages:\n"
+        "    - English\n"
+        "    - Cantonese\n"
+        "    - Mandarin\n"
+        "    - en\n"
+        "  preferred_language_margin: 0.2\n"
+        "  vad_filter: true\n"
+        "  prompt: '  English, 廣東話, 中文  '\n"
+        % (tmp_path / "state"),
+        encoding="utf-8",
+    )
+    cfg = load_config(yaml_file)
+    assert cfg.stt.preferred_languages == ["en", "yue", "zh"]
+    assert cfg.stt.preferred_language_margin == pytest.approx(0.2)
+    assert cfg.stt.vad_filter is True
+    assert cfg.stt.prompt == "English, 廣東話, 中文"
+
+    monkeypatch.setenv("KEYSTONE_STT_PREFERRED_LANGUAGES", "yue, zh, en")
+    monkeypatch.setenv("KEYSTONE_STT_PREFERRED_LANGUAGE_MARGIN", "0.25")
+    monkeypatch.setenv("KEYSTONE_STT_VAD_FILTER", "false")
+    monkeypatch.setenv("KEYSTONE_STT_PROMPT", "Hello")
+    env_cfg = load_config(yaml_file)
+    assert env_cfg.stt.preferred_languages == ["yue", "zh", "en"]
+    assert env_cfg.stt.preferred_language_margin == pytest.approx(0.25)
+    assert env_cfg.stt.vad_filter is False
+    assert env_cfg.stt.prompt == "Hello"
+
+    bad = Config(state_dir=tmp_path / "s_bad")
+    bad.device.advertise_ip = "127.0.0.1"
+    bad.stt.preferred_language_margin = -0.1
+    with pytest.raises(ValueError, match="preferred_language_margin"):
+        bad.resolve_defaults()
+
+
+@pytest.mark.parametrize(
+    ("responses", "expected_text", "expected_calls"),
+    [
+        # Fast path: auto-detect already lands on a preferred language -> 1 request only.
+        (
+            {
+                None: {
+                    "language": "cantonese",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "你好", "avg_logprob": -0.3}],
+                }
+            },
+            "你好",
+            [None],
+        ),
+        # Cantonese misdetected as Vietnamese -> retries preferred languages and picks yue.
+        (
+            {
+                None: {
+                    "language": "vi",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "Xin chào", "avg_logprob": -0.68}],
+                },
+                "en": {
+                    "language": "en",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "uh huh", "avg_logprob": -1.05}],
+                },
+                "yue": {
+                    "language": "yue",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "唔該借借", "avg_logprob": -0.31}],
+                },
+                "zh": {
+                    "language": "zh",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "麻烦借过", "avg_logprob": -0.49}],
+                },
+            },
+            "唔該借借",
+            [None, "en", "yue", "zh"],
+        ),
+        # Genuine Vietnamese speaker -> auto-detect is much stronger than preferred -> keep vi.
+        (
+            {
+                None: {
+                    "language": "vietnamese",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "Cảm ơn bạn", "avg_logprob": -0.20}],
+                },
+                "en": {
+                    "language": "en",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "come on", "avg_logprob": -1.10}],
+                },
+                "yue": {
+                    "language": "yue",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "感恩", "avg_logprob": -0.78}],
+                },
+                "zh": {
+                    "language": "zh",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "感恩", "avg_logprob": -0.88}],
+                },
+            },
+            "Cảm ơn bạn",
+            [None, "en", "yue", "zh"],
+        ),
+        # Borderline noisy Cantonese within margin (0.15) -> preferred language wins.
+        (
+            {
+                None: {
+                    "language": "vi",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "gì vậy", "avg_logprob": -0.50}],
+                },
+                "en": {
+                    "language": "en",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "hey", "avg_logprob": -0.95}],
+                },
+                "yue": {
+                    "language": "yue",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "乜嘢呀", "avg_logprob": -0.60}],
+                },
+                "zh": {
+                    "language": "zh",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "什么呀", "avg_logprob": -0.72}],
+                },
+            },
+            "乜嘢呀",
+            [None, "en", "yue", "zh"],
+        ),
+        # Auto-detect filtered out as hallucination -> valid preferred candidate wins.
+        (
+            {
+                None: {
+                    "language": "vi",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "Thanks for watching!", "avg_logprob": -0.2}],
+                },
+                "en": {"language": "en", "segments": []},
+                "yue": {
+                    "language": "yue",
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "開門呀", "avg_logprob": -0.45}],
+                },
+                "zh": {"language": "zh", "segments": []},
+            },
+            "開門呀",
+            [None, "en", "yue", "zh"],
+        ),
+    ],
+)
+async def test_openai_preferred_languages_fallback_and_extra_fields(
+    responses, expected_text, expected_calls
+):
+    seen_forms: list[dict[str, str]] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        form = await request.post()
+        fields = {key: str(form[key]) for key in form if key != "file"}
+        seen_forms.append(fields)
+        lang = fields.get("language")
+        return web.json_response(responses[lang])
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", handler)
+    async with TestServer(app) as server:
+        t = OpenAICompatibleTranscriber(
+            SttConfig(
+                enabled=True,
+                backend="openai",
+                base_url=str(server.make_url("/v1")),
+                model="Systran/faster-whisper-large-v3",
+                preferred_languages=["en", "yue", "zh"],
+                preferred_language_margin=0.15,
+                vad_filter=True,
+                prompt="English, 廣東話, 中文",
+            )
+        )
+        try:
+            segs = await t.transcribe(np.zeros(16_000, dtype=np.float32))
+            assert [s.text for s in segs] == [expected_text]
+            assert [f.get("language") for f in seen_forms] == expected_calls
+            for fields in seen_forms:
+                assert fields["vad_filter"] == "true"
+                assert fields["prompt"] == "English, 廣東話, 中文"
+        finally:
+            await t.close()
+
+
+def test_onnx_detect_language_prefers_priority_languages_within_margin(monkeypatch):
+    t = WhisperOnnxTranscriber(
+        SttConfig(preferred_languages=["en", "zh"], preferred_language_margin=0.5)
+    )
+    t.sot = 50258
+    t.lang_to_id = {"en": 0, "zh": 1, "vi": 2}
+
+    # vi edges out zh by 0.2 (< margin 0.5) -> picks zh
+    logits_close = np.array([[[0.0, 2.0, 2.2]]], dtype=np.float32)
+    monkeypatch.setattr(t, "_run_decoder", lambda *_: (logits_close, {}))
+    assert t._detect_language(np.empty(0)) == "zh"
+
+    # vi beats en and zh by 2.0 (> margin 0.5) -> keeps vi
+    logits_clear_vi = np.array([[[0.0, 1.0, 3.0]]], dtype=np.float32)
+    monkeypatch.setattr(t, "_run_decoder", lambda *_: (logits_clear_vi, {}))
+    assert t._detect_language(np.empty(0)) == "vi"
+
+
 @pytest.fixture
 def windowed_stt_clip():
     sr = stt_mod.SAMPLE_RATE

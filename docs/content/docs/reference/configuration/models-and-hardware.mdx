@@ -158,6 +158,10 @@ Native Protect Speech-to-Text: event transcripts (Protect featureFlags `supportT
 | `model_dir` | `<state_dir>/models/<model>` for ONNX | `KEYSTONE_STT_MODEL_DIR` | ONNX model folder or, for `openvino`, the required local Whisper export directory |
 | `auto_download` | `true` | `KEYSTONE_STT_AUTO_DOWNLOAD` | Download pinned ONNX weights or the Silero detector used by `openvino` |
 | `language` | empty | `KEYSTONE_STT_LANGUAGE` | Empty (or `auto`) auto-detects per 30 s window; or an ISO code such as `en` |
+| `preferred_languages` | `[]` | `KEYSTONE_STT_PREFERRED_LANGUAGES` | Priority language codes (list or comma-separated string, e.g. `[en, yue, zh]`) when `language` is auto-detect. If auto-detect returns another language, Keystone checks these first and keeps the other language only when it is clearly more confident. |
+| `preferred_language_margin` | `0.15` | `KEYSTONE_STT_PREFERRED_LANGUAGE_MARGIN` | Log-probability margin (`0`–`2`) favoring `preferred_languages` over an unexpected auto-detected language |
+| `vad_filter` | `false` | `KEYSTONE_STT_VAD_FILTER` | `openai` only: send `vad_filter=true` to servers such as Speaches / faster-whisper-server |
+| `prompt` | empty | `KEYSTONE_STT_PROMPT` | `openai` only: optional transcription prompt (`prompt` form field) |
 | `threads` | `2` | `KEYSTONE_STT_THREADS` | At least `1` |
 | `base_url` | empty | `KEYSTONE_STT_BASE_URL` | `openai` backend, for example `http://192.0.2.30:8000/v1`. Required when `backend: openai` is enabled. |
 | `api_key` | empty | `KEYSTONE_STT_API_KEY` | `openai` backend |

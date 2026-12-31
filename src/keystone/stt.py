@@ -184,6 +184,54 @@ WHISPER_MODELS: dict[str, WhisperModelSpec] = {
 DEFAULT_WHISPER_MODEL = "whisper-base"
 WHISPER_QUANTIZATIONS = {"int8": "_int8", "fp32": "", "fp16": "_fp16", "q4": "_q4"}
 STT_BACKENDS = ("onnx", "openai", "openvino")
+_STT_LANGUAGE_ALIASES: dict[str, str] = {
+    "english": "en",
+    "cantonese": "yue",
+    "canto": "yue",
+    "zh-hk": "yue",
+    "zh-yue": "yue",
+    "chinese": "zh",
+    "mandarin": "zh",
+    "mando": "zh",
+    "zh-cn": "zh",
+    "zh-tw": "zh",
+    "vietnamese": "vi",
+    "viet": "vi",
+    "french": "fr",
+    "german": "de",
+    "spanish": "es",
+    "japanese": "ja",
+    "korean": "ko",
+    "thai": "th",
+    "dutch": "nl",
+    "russian": "ru",
+    "italian": "it",
+    "portuguese": "pt",
+}
+
+
+def normalize_stt_language(value: str | None) -> str:
+    """Normalize ISO language codes or full language names (e.g. 'Cantonese' -> 'yue')."""
+    key = (value or "").strip().lower().replace("_", "-")
+    return _STT_LANGUAGE_ALIASES.get(key, key)
+
+
+def normalize_stt_preferred_languages(raw: Any, key: str = "stt.preferred_languages") -> list[str]:
+    """Normalize a list or comma-separated string of priority STT language codes."""
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    if not isinstance(raw, list):
+        raise ValueError(f"{key} must be a list or comma-separated string (got {raw!r})")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for value in raw:
+        if not isinstance(value, str):
+            raise ValueError(f"{key} has invalid language {value!r}")
+        code = normalize_stt_language(value)
+        if code and code != "auto" and code not in seen:
+            seen.add(code)
+            normalized.append(code)
+    return normalized
 
 
 def normalize_stt_model(value: str) -> str:
@@ -946,9 +994,23 @@ class WhisperOnnxTranscriber:
             return "en"
         logits, _ = self._run_decoder([self.sot], hidden, None)
         last = logits[0, -1]
-        ids = list(self.lang_to_id.values())
-        best = ids[int(np.argmax(last[ids]))]
-        return next(k for k, v in self.lang_to_id.items() if v == best)
+        langs = list(self.lang_to_id.keys())
+        ids = [self.lang_to_id[k] for k in langs]
+        logprobs = _log_softmax(last[ids])
+        best_idx = int(np.argmax(logprobs))
+        best_lang = langs[best_idx]
+        best_lp = float(logprobs[best_idx])
+        preferred = [
+            code for code in normalize_stt_preferred_languages(self.config.preferred_languages)
+            if code in self.lang_to_id
+        ]
+        if not preferred or best_lang in preferred:
+            return best_lang
+        lp_by_lang = {lang: float(lp) for lang, lp in zip(langs, logprobs, strict=True)}
+        best_pref = max(preferred, key=lambda code: lp_by_lang[code])
+        if lp_by_lang[best_pref] >= best_lp - self.config.preferred_language_margin:
+            return best_pref
+        return best_lang
 
     def _apply_timestamp_rules(
         self, logits: np.ndarray, sampled: list[int], window_samples: int
@@ -1137,14 +1199,70 @@ class OpenAICompatibleTranscriber:
             if self.config.window_seconds > 0:
                 segments = await self._transcribe_windows(audio)
             else:
-                data = await self._request_transcription(audio, windowed=False)
-                segments = parse_openai_segments(data, audio.size / SAMPLE_RATE)
+                segments = await self._transcribe_native(audio)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
             raise
         self.transcriptions += 1
         self.last_elapsed_ms = int((time.monotonic() - started) * 1000)
         self.total_elapsed_ms += self.last_elapsed_ms
+        return segments
+
+    async def _transcribe_native(self, audio: np.ndarray) -> list[SttSegment]:
+        duration_s = audio.size / SAMPLE_RATE
+        wav_bytes = audio_to_wav_bytes(audio)
+        data = await self._request_transcription(audio, windowed=False, wav_bytes=wav_bytes)
+        segments, score, detected = _parse_openai_with_score(data, duration_s)
+        language = normalize_stt_language(self.config.language)
+        preferred = normalize_stt_preferred_languages(self.config.preferred_languages)
+        if (
+            not preferred
+            or (language and language != "auto")
+            or not detected
+            or detected in preferred
+        ):
+            return segments
+
+        best_candidate: tuple[str, list[SttSegment], float | None] | None = None
+        for cand_lang in preferred:
+            cand_data = await self._request_transcription(
+                audio, windowed=False, language_override=cand_lang, wav_bytes=wav_bytes
+            )
+            cand_segs, cand_score, _ = _parse_openai_with_score(cand_data, duration_s)
+            if not cand_segs:
+                continue
+            if best_candidate is None or (
+                cand_score is not None
+                and (best_candidate[2] is None or cand_score > best_candidate[2])
+            ):
+                best_candidate = (cand_lang, cand_segs, cand_score)
+
+        if best_candidate is None:
+            return segments
+
+        best_lang, best_segs, best_score = best_candidate
+        margin = self.config.preferred_language_margin
+        score_str = f"{score:.3f}" if score is not None else "n/a"
+        best_score_str = f"{best_score:.3f}" if best_score is not None else "n/a"
+        if not segments or (
+            score is not None and best_score is not None and best_score >= score - margin
+        ):
+            LOG.info(
+                "STT auto-detected %s (score=%s); overriding with preferred language %s (score=%s)",
+                detected,
+                score_str,
+                best_lang,
+                best_score_str,
+            )
+            return best_segs
+        LOG.debug(
+            "STT keeping auto-detected %s (score=%s) over preferred %s (score=%s, margin=%.2f)",
+            detected,
+            score_str,
+            best_lang,
+            best_score_str,
+            margin,
+        )
         return segments
 
     async def _transcribe_windows(self, audio: np.ndarray) -> list[SttSegment]:
@@ -1173,23 +1291,44 @@ class OpenAICompatibleTranscriber:
             raise
         return [segment for segment in results if segment is not None]
 
-    async def _request_transcription(self, audio: np.ndarray, *, windowed: bool) -> Any:
+    async def _request_transcription(
+        self,
+        audio: np.ndarray,
+        *,
+        windowed: bool,
+        language_override: str | None = None,
+        wav_bytes: bytes | None = None,
+    ) -> Any:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=float(self.config.timeout_seconds))
             )
         form = aiohttp.FormData()
-        form.add_field("file", audio_to_wav_bytes(audio), filename="audio.wav", content_type="audio/wav")
+        form.add_field(
+            "file",
+            wav_bytes if wav_bytes is not None else audio_to_wav_bytes(audio),
+            filename="audio.wav",
+            content_type="audio/wav",
+        )
         model = self.config.model or "whisper-1"
         form.add_field("model", model)
         form.add_field("response_format", "json" if windowed else "verbose_json")
         if not windowed:
             form.add_field("timestamp_granularities[]", "segment")
-        language = (self.config.language or "").strip().lower()
+        language = normalize_stt_language(
+            language_override if language_override is not None else self.config.language
+        )
         if language and language != "auto":
             # OpenAI's gpt-transcribe takes a list of language hints; other models reject that field.
             field = "languages[]" if model.lower().startswith("gpt-transcribe") else "language"
             form.add_field(field, language)
+        elif model.lower().startswith("gpt-transcribe") and self.config.preferred_languages:
+            for code in normalize_stt_preferred_languages(self.config.preferred_languages):
+                form.add_field("languages[]", code)
+        if self.config.vad_filter:
+            form.add_field("vad_filter", "true")
+        if self.config.prompt:
+            form.add_field("prompt", self.config.prompt)
         headers = {"Authorization": f"Bearer {self.config.api_key}"} if self.config.api_key else {}
         async with self._session.post(self.endpoint, data=form, headers=headers) as resp:
             text = await resp.text()
@@ -1219,38 +1358,44 @@ def _optional_float(value: Any) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
+_OpenAiEntry = tuple[SttSegment, bool, bool, float | None, float | None]
+
+
 def _openai_seek_windows(
-    entries: list[tuple[SttSegment, bool, bool, float | None]], window_ms: int
-) -> list[list[tuple[SttSegment, bool, bool]]] | None:
+    entries: list[_OpenAiEntry], window_ms: int
+) -> list[list[tuple[SttSegment, bool, bool, float | None]]] | None:
     """Group segments by Whisper's ``seek`` offset when all entries carry a bounded seek."""
-    if not entries or any(seek is None for _, _, _, seek in entries):
+    if not entries or any(seek is None for _, _, _, seek, _ in entries):
         return None
-    by_seek: dict[float, list[tuple[SttSegment, bool, bool]]] = {}
-    for item, uncertain, has_ratio, seek in entries:
+    by_seek: dict[float, list[tuple[SttSegment, bool, bool, float | None]]] = {}
+    for item, uncertain, has_ratio, seek, avg_logprob in entries:
         assert seek is not None
-        by_seek.setdefault(seek, []).append((item, uncertain, has_ratio))
+        by_seek.setdefault(seek, []).append((item, uncertain, has_ratio, avg_logprob))
     windows = list(by_seek.values())
     for win in windows:
-        starts = [item.start_ms for item, _, _ in win]
+        starts = [item.start_ms for item, _, _, _ in win]
         if max(starts) - min(starts) > window_ms:
             return None
     return windows
 
 
 def _filter_openai_entries(
-    entries: list[tuple[SttSegment, bool, bool, float | None]], window_ms: int
-) -> list[SttSegment]:
+    entries: list[_OpenAiEntry], window_ms: int
+) -> tuple[list[SttSegment], float | None]:
     windows = _openai_seek_windows(entries, window_ms)
     if windows is None:
         # Without Whisper's seek metadata, actual decoding windows can cross fixed 30 s boundaries.
         # Strip contiguous periodic repetition loops within any 30 s span first, then apply the
         # per-window compression check on 30 s chunks anchored at each chunk's first segment.
         ordered = sorted(
-            ((item, uncertain, has_ratio) for item, uncertain, has_ratio, _ in entries),
+            (
+                (item, uncertain, has_ratio, avg_logprob)
+                for item, uncertain, has_ratio, _, avg_logprob in entries
+            ),
             key=lambda entry: (entry[0].start_ms, entry[0].end_ms),
         )
-        texts = [item.text.strip() for item, _, _ in ordered]
-        cleaned: list[tuple[SttSegment, bool, bool]] = []
+        texts = [item.text.strip() for item, _, _, _ in ordered]
+        cleaned: list[tuple[SttSegment, bool, bool, float | None]] = []
         i = 0
         while i < len(ordered):
             start_ms = ordered[i][0].start_ms
@@ -1261,7 +1406,7 @@ def _filter_openai_entries(
             for j in range(end, i + 1, -1):
                 text_all = " ".join(t for t in texts[i:j] if t)
                 if text_all and _hallucinated_text(
-                    text_all, any(flag for _, flag, _ in ordered[i:j])
+                    text_all, any(flag for _, flag, _, _ in ordered[i:j])
                 ):
                     dropped_until = j
                     break
@@ -1279,25 +1424,37 @@ def _filter_openai_entries(
             windows[-1].append(entry)
 
     out: list[SttSegment] = []
+    weighted_sum = 0.0
+    total_weight = 0.0
     for win in windows:
-        win_segs = [item for item, _, _ in win]
-        win_uncertain = any(flag for _, flag, _ in win)
-        has_server_ratio = all(has_ratio for _, _, has_ratio in win)
+        win_segs = [item for item, _, _, _ in win]
+        win_uncertain = any(flag for _, flag, _, _ in win)
+        has_server_ratio = all(has_ratio for _, _, has_ratio, _ in win)
         if not _is_repetitive_window(
             win_segs, win_uncertain, check_compression=not has_server_ratio
         ):
             out.extend(win_segs)
-    return out
+            for item, _, _, avg_logprob in win:
+                if avg_logprob is not None:
+                    weight = max(1, item.end_ms - item.start_ms)
+                    weighted_sum += avg_logprob * weight
+                    total_weight += weight
+    score = (weighted_sum / total_weight) if total_weight > 0 else None
+    return out, score
 
 
-def parse_openai_segments(data: Any, duration_s: float) -> list[SttSegment]:
+def _parse_openai_with_score(
+    data: Any, duration_s: float
+) -> tuple[list[SttSegment], float | None, str | None]:
     if not isinstance(data, dict):
-        return []
+        return [], None, None
+    raw_lang = data.get("language")
+    detected = normalize_stt_language(raw_lang) if isinstance(raw_lang, str) and raw_lang.strip() else None
     raw_segments = data.get("segments")
     if isinstance(raw_segments, list) and raw_segments:
         window_ms = CHUNK_SECONDS * 1000
         duration_ms = int(round(duration_s * 1000)) if duration_s > 0 else 0
-        entries: list[tuple[SttSegment, bool, bool, float | None]] = []
+        entries: list[_OpenAiEntry] = []
         for seg in raw_segments:
             if not isinstance(seg, dict):
                 continue
@@ -1333,17 +1490,22 @@ def parse_openai_segments(data: Any, duration_s: float) -> list[SttSegment]:
                 continue
             seek = _optional_float(seg.get("seek"))
             entries.append(
-                (SttSegment(start_ms, end_ms, text), uncertain, comp_ratio is not None, seek)
+                (SttSegment(start_ms, end_ms, text), uncertain, comp_ratio is not None, seek, avg_logprob)
             )
-        return _filter_openai_entries(entries, window_ms)
+        segs, score = _filter_openai_entries(entries, window_ms)
+        return segs, score, detected
     if isinstance(data.get("text"), str) and data["text"].strip():
         text = data["text"]
         within_single_window = duration_s <= CHUNK_SECONDS
         if not _hallucinated_text(text, False) and (
             not within_single_window or _compression_ratio(text) <= COMPRESSION_RATIO_THRESHOLD
         ):
-            return [SttSegment(0, int(round(duration_s * 1000)), text)]
-    return []
+            return [SttSegment(0, int(round(duration_s * 1000)), text)], None, detected
+    return [], None, detected
+
+
+def parse_openai_segments(data: Any, duration_s: float) -> list[SttSegment]:
+    return _parse_openai_with_score(data, duration_s)[0]
 
 
 def create_transcriber(

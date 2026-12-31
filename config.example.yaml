@@ -332,6 +332,10 @@ stt:
   # model_dir: /state/models/whisper-base   # Defaults to <state_dir>/models/<model>
   auto_download: true
   language: ""                      # "" = auto-detect, or an ISO code such as "en"
+  preferred_languages: []           # Priority languages when auto-detecting, e.g. [en, yue, zh]
+  preferred_language_margin: 0.15   # Log-prob slack favoring preferred_languages over other detections
+  vad_filter: false                 # openai only: send vad_filter=true (Speaches / faster-whisper-server)
+  prompt: ""                        # openai only: optional initial prompt for /v1/audio/transcriptions
   threads: 2
   # base_url: http://gpu-box:8000/v1        # openai backend (speaches, whisper.cpp server, OpenAI…)
   # api_key: ""

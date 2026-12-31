@@ -91,6 +91,10 @@ OpenAI's hosted `whisper-1` is scheduled to shut down on February 26, 2027. See 
 | `model_dir` | `<state_dir>/models/<model>` for ONNX | The ONNX model folder. For `openvino`, you must set this to a local OpenVINO GenAI Whisper export directory. |
 | `auto_download` | `true` | Downloads pinned, SHA-256-verified ONNX weights on first use. For `openvino`, only the Silero VAD model downloads automatically. |
 | `language` | `""` | `""` auto-detects, or an ISO code such as `en`. |
+| `preferred_languages` | `[]` | Priority language codes (e.g. `[en, yue, zh]`) used when `language` is auto-detect. If auto-detect returns a different language, Keystone retries these and picks the best match unless the other language is clearly more confident. |
+| `preferred_language_margin` | `0.15` | Log-probability margin (`0`–`2`) favoring `preferred_languages` over an unexpected auto-detected language. |
+| `vad_filter` | `false` | `openai` only: send `vad_filter=true` (supported by Speaches / faster-whisper-server). |
+| `prompt` | `""` | `openai` only: optional transcription prompt (`prompt` form field) to guide vocabulary or script. |
 | `threads` | `2` | CPU threads for local Whisper. |
 | `base_url` | | `openai` backend server, such as `http://192.0.2.20:8000/v1`. |
 | `api_key` | `""` | `openai` backend key, or set `KEYSTONE_STT_API_KEY`. |
