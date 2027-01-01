@@ -64,13 +64,21 @@ Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone'
 
 ### Fallback to the CPU [#fallback]
 
-- If OpenVINO fails to initialize, Keystone logs a warning and falls back to CPU automatically.
+- If OpenVINO fails to initialize, Keystone logs a warning and runs ONNX models on the CPU.
+- If the OpenVINO device probe fails, `keystone doctor` prints `WARN  OpenVINO devices: probe failed`. A successful probe that finds no devices prints `INFO  OpenVINO devices: none detected`.
+- If the probe crashes or times out, Keystone skips the built-in OpenVINO caption model for that run. Even loading it on the CPU could crash Keystone.
 - An `AUTO` device runs models on the GPU or NPU that OpenVINO finds, and on ONNX Runtime's CPU provider when there is none or the GPU fails.
 - OpenVINO's CPU plugin can use several GB more memory. It runs models only with `openvino_device: CPU`, or when ONNX Runtime retries a model that failed to compile on an NPU.
 - Active providers show up on the status dashboard and in `/api/status`.
 - At AI Port startup, Keystone warns and uses software decode if an explicitly requested `vaapi` or `videotoolbox` backend is unavailable. With `ffmpeg_hwaccel: auto`, startup fallback is silent.
 - `ffmpeg_hwaccel: auto` uses VA-API only when FFmpeg can initialize it and run `scale_vaapi` video processing. Intel Gen 9 and Gen 9.5 GPUs such as the UHD 630 can fail that check with the free `intel-media-va-driver`, which lacks video processing support, and then use software decode.
 - The AI Port analyzer tries VA-API decoding even when the camera's H.264 profile differs from the profiles the driver advertises. This lets compatible Baseline cameras use hardware decoding on Intel drivers that advertise Constrained Baseline.
+
+### OpenVINO probe aborts in a Linux container
+
+If `keystone doctor` reports `SIGABRT` and a CPU topology hint, check `cat /sys/devices/system/cpu/online` inside the container. OpenVINO 2026.5.1 can abort during device discovery when this file lists only individual CPU IDs (for example, `2,5`) instead of a range such as `2-3`. The hint identifies a possible trigger. Other failures can also cause `SIGABRT`.
+
+For a comparison, use a disposable guest with the same runtime and a contiguous range of at least two online CPUs. Verify the range inside that guest before running `keystone doctor`. Changing process affinity alone may leave the online list unchanged. A listed GPU still needs a successful model run to confirm inference works.
 
 ### OpenVINO cache and defaults [#openvino-cache]
 
