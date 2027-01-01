@@ -230,6 +230,18 @@ def probe_openvino_status() -> OpenVinoProbeResult:
         return _probe_openvino_status_cached()
 
 
+def cached_openvino_status() -> OpenVinoProbeResult | None:
+    """Read a completed probe without starting or waiting for enumeration."""
+    if not _OPENVINO_PROBE_LOCK.acquire(blocking=False):
+        return None
+    try:
+        if not _probe_openvino_status_cached.cache_info().currsize:
+            return None
+        return _probe_openvino_status_cached()
+    finally:
+        _OPENVINO_PROBE_LOCK.release()
+
+
 def _clear_openvino_probe_cache() -> None:
     with _OPENVINO_PROBE_LOCK:
         _probe_openvino_status_cached.cache_clear()
